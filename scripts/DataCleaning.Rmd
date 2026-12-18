@@ -1,0 +1,174 @@
+---
+title: "Chord DNA: Data Cleaning"
+output: html_document
+---
+
+```{r setup}
+library(tidyverse)
+library(here)
+
+chords_raw <- readRDS(here("data", "chords_raw.rds"))
+```
+
+## Seeing how the chords are actually written
+
+```{r}
+chords_raw |>
+  slice_sample(n = 2000) |>
+  mutate(clean = str_remove_all(chords, "<[^>]+>")) |>
+  separate_longer_delim(clean, delim = " ") |>
+  filter(clean != "") |>
+  count(clean, sort = TRUE) |>
+  print(n = 30)
+```
+
+## Filter and sample
+
+```{r}
+set.seed(591)
+
+songs <- chords_raw |>
+  filter(!is.na(chords), !is.na(main_genre), main_genre != "") |>
+  mutate(
+    song_id  = row_number(),
+    clean    = str_squish(str_remove_all(chords, "<[^>]+>")),
+    n_chords = str_count(clean, "\\S+")
+  ) |>
+  filter(n_chords >= 8) |>
+  slice_sample(n = 20000, by = main_genre) |>
+  select(song_id, main_genre, release_date, spotify_song_id, clean, n_chords)
+
+count(songs, main_genre)
+```
+
+```{r}
+count(songs, main_genre, sort = TRUE)
+```
+
+## Breaking the songs into single chords
+
+```{r}
+chord_long <- songs |>
+  separate_longer_delim(clean, delim = " ") |>
+  rename(chord = clean) |>
+  mutate(position = row_number(), .by = song_id)
+```
+
+## Decoding each chord
+
+```{r}
+note_values <- c(C = 0, D = 2, E = 4, F = 5, G = 7, A = 9, B = 11)
+
+chord_parsed <- chord_long |>
+  mutate(
+    chord       = str_remove(chord, "/.*"),
+    letter      = str_sub(chord, 1, 1),
+    accidental  = str_match(chord, "^[A-G](#|b|s(?!us))")[, 2],
+    rest        = str_remove(chord, "^[A-G](#|b|s(?!us))?"),
+    is_minor    = str_detect(rest, "^m(?!aj)"),
+    has_seventh = str_detect(rest, "7"),
+    pitch       = (note_values[letter] +
+                     case_when(
+                       accidental %in% c("#", "s") ~ 1,
+                       accidental == "b" ~ -1,
+                       TRUE ~ 0
+                     )) %% 12
+  ) |>
+  filter(!is.na(pitch))
+```
+
+## Guessing each song's key
+
+```{r}
+diatonic <- tibble(
+  interval = c(0, 2, 4, 5, 7, 9),
+  is_minor = c(FALSE, TRUE, TRUE, FALSE, FALSE, TRUE),
+  fits     = TRUE
+)
+
+chord_counts <- chord_parsed |>
+  count(song_id, pitch, is_minor)
+
+key_scores <- chord_counts |>
+  cross_join(tibble(tonic = 0:11)) |>
+  mutate(interval = (pitch - tonic) %% 12) |>
+  left_join(diatonic, by = c("interval", "is_minor")) |>
+  summarise(
+    fit_score  = sum(n[!is.na(fits)]),
+    tonic_hits = sum(n[interval == 0 & !is_minor]),
+    .by = c(song_id, tonic)
+  )
+
+song_keys <- key_scores |>
+  arrange(song_id, desc(fit_score), desc(tonic_hits)) |>
+  slice_head(n = 1, by = song_id) |>
+  select(song_id, tonic)
+```
+
+## Converting to Roman numerals
+
+```{r}
+numerals <- c("I", "bII", "II", "bIII", "III", "IV",
+              "#IV", "V", "bVI", "VI", "bVII", "VII")
+
+chord_roman <- chord_parsed |>
+  left_join(song_keys, by = "song_id") |>
+  mutate(
+    interval = (pitch - tonic) %% 12,
+    roman    = numerals[interval + 1],
+    roman    = if_else(is_minor, str_to_lower(roman), roman)
+  )
+```
+
+## Collapse repeated chords
+
+```{r}
+chord_roman <- chord_roman |>
+  arrange(song_id, position) |>
+  filter(roman != lag(roman, default = ""), .by = song_id)
+```
+
+## Rebuilding songs and checking
+
+```{r}
+songs_roman <- chord_roman |>
+  summarise(
+    roman_seq   = str_c(roman, collapse = " "),
+    n_unique    = n_distinct(roman),
+    pct_minor   = mean(is_minor),
+    pct_seventh = mean(has_seventh),
+    n_chords    = n(),
+    .by = c(song_id, main_genre, release_date)
+  )
+
+chord_roman |> count(roman, sort = TRUE) |> head(12)
+
+songs_roman |> slice_sample(n = 5) |> select(main_genre, roman_seq)
+
+songs_roman |>
+  summarise(avg_seventh = mean(pct_seventh), .by = main_genre) |>
+  arrange(desc(avg_seventh))
+```
+## Spot checking and checking for duplicates
+
+```{r}
+# Spot-check 10 songs you can look up
+songs_roman |>
+  left_join(select(songs, song_id, spotify_song_id), by = "song_id") |>
+  slice_sample(n = 10) |>
+  mutate(link = str_c("https://open.spotify.com/track/", spotify_song_id)) |>
+  select(main_genre, roman_seq, link)
+
+# Check for duplicate tabs
+songs_roman |>
+  count(roman_seq, sort = TRUE) |>
+  filter(n > 1)
+```
+
+## Save
+
+```{r}
+saveRDS(songs_roman, here("data", "songs_roman.rds"))
+saveRDS(chord_roman, here("data", "chord_roman.rds"))
+```
+
