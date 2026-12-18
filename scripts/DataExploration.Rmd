@@ -1,0 +1,29 @@
+---
+title: "Chord DNA: First Look"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+library(tidyverse)
+library(data.table)
+```
+
+## Load the data
+
+```{r load}
+chords_raw <- fread("data/chordonomicon_v2.csv") |> as_tibble()
+
+glimpse(chords_raw)
+```
+
+## Songs per genre
+
+```{r genres}
+chords_raw |>
+  count(main_genre, sort = TRUE)
+```
+
+```{r}
+head(chords_raw$chords)
+```
+
